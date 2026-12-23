@@ -1,23 +1,6 @@
-import {
-  DirectionalLight,
-  DynamicDrawUsage,
-  HemisphereLight,
-  InstancedBufferAttribute,
-  InstancedMesh,
-  Mesh,
-  MeshStandardMaterial,
-  PCFShadowMap,
-  PerspectiveCamera,
-  PlaneGeometry,
-  Scene,
-  ShadowMaterial,
-  WebGLRenderer,
-} from "three";
-import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { COUNT, STRIDE, formations, hash, smoothstep } from "./formations";
+import { HALF_FOV, type Painter } from "./painter";
 
-const FOV = 24;
-const HALF_FOV = Math.tan((FOV * Math.PI) / 360);
 const TRANSITION_SECONDS = 1.5;
 /** Small stages keep this many pixels at the bottom clear for the caption. */
 const CAPTION_SPACE = 44;
@@ -29,49 +12,14 @@ export interface Engine {
   dispose(): void;
 }
 
-/** Throws if WebGL is unavailable. */
-export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine {
-  const renderer = new WebGLRenderer({ canvas, alpha: true, antialias: true });
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = PCFShadowMap;
-  let pixelRatio = Math.min(window.devicePixelRatio, 1.75);
-
-  const scene = new Scene();
-  const camera = new PerspectiveCamera(FOV, 1, 1, 120);
-
-  scene.add(new HemisphereLight(0xffffff, 0x9aa4b5, 1.7));
-  const sun = new DirectionalLight(0xffffff, 2.4);
-  sun.position.set(-5, 13, 8);
-  sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.camera.left = sun.shadow.camera.bottom = -9;
-  sun.shadow.camera.right = sun.shadow.camera.top = 9;
-  sun.shadow.camera.far = 35;
-  sun.shadow.normalBias = 0.03;
-  sun.shadow.radius = 3;
-  scene.add(sun);
-
-  const geometry = new RoundedBoxGeometry(1, 1, 1, 2, 0.07);
-  const material = new MeshStandardMaterial({ roughness: 0.6 });
-  const cubes = new InstancedMesh(geometry, material, COUNT);
-  const colors = new Float32Array(COUNT * 3);
-  cubes.instanceColor = new InstancedBufferAttribute(colors, 3).setUsage(DynamicDrawUsage);
-  cubes.instanceMatrix.setUsage(DynamicDrawUsage);
-  cubes.castShadow = cubes.receiveShadow = true;
-  cubes.frustumCulled = false;
-  scene.add(cubes);
-
-  const floorGeometry = new PlaneGeometry(80, 80);
-  const floorMaterial = new ShadowMaterial({ opacity: 0.24 });
-  const floor = new Mesh(floorGeometry, floorMaterial);
-  floor.rotation.x = -Math.PI / 2;
-  floor.receiveShadow = true;
-  scene.add(floor);
+export function createEngine(canvas: HTMLCanvasElement, painter: Painter, still: boolean, onSlow?: () => void): Engine {
+  let pixelRatio = Math.min(window.devicePixelRatio, 1.5);
+  let aspect = 1;
 
   const current = new Float32Array(COUNT * STRIDE);
   const origin = new Float32Array(COUNT * STRIDE);
   const target = new Float32Array(COUNT * STRIDE);
-  const matrices = cubes.instanceMatrix.array;
+  const eye = { x: 0, y: 0, z: 1, targetY: 0 };
 
   let chapter = 0;
   let progress = 1;
@@ -95,24 +43,7 @@ export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine 
         for (let c = 0; c < STRIDE; c++) current[o + c] = origin[o + c] + (target[o + c] - origin[o + c]) * k;
         current[o + 1] += Math.sin(k * Math.PI) * (0.3 + hash(i + 8) * 1.4);
       }
-      const cos = Math.cos(current[o + 6]);
-      const sin = Math.sin(current[o + 6]);
-      const m = i * 16;
-      matrices[m] = cos * current[o + 3];
-      matrices[m + 2] = -sin * current[o + 3];
-      matrices[m + 5] = current[o + 4];
-      matrices[m + 8] = sin * current[o + 5];
-      matrices[m + 10] = cos * current[o + 5];
-      matrices[m + 12] = current[o];
-      matrices[m + 13] = current[o + 1];
-      matrices[m + 14] = current[o + 2];
-      matrices[m + 15] = 1;
-      colors[i * 3] = current[o + 7];
-      colors[i * 3 + 1] = current[o + 8];
-      colors[i * 3 + 2] = current[o + 9];
     }
-    cubes.instanceMatrix.needsUpdate = true;
-    if (cubes.instanceColor) cubes.instanceColor.needsUpdate = true;
   }
 
   function updateCamera(ease: number) {
@@ -123,21 +54,19 @@ export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine 
     view.halfHeight += (goal.halfHeight - view.halfHeight) * ease;
     view.centerY += (goal.centerY - view.centerY) * ease;
 
-    const distance = Math.max(view.halfHeight, view.halfWidth / camera.aspect) / HALF_FOV + 3;
+    const distance = Math.max(view.halfHeight, view.halfWidth / aspect) / HALF_FOV + 3;
     const azimuth = view.azimuth + dragYaw + (still ? 0 : Math.sin(time * 0.22) * 0.14);
     const flat = Math.cos(view.elevation) * distance;
-    camera.position.set(
-      Math.sin(azimuth) * flat,
-      view.centerY + Math.sin(view.elevation) * distance,
-      Math.cos(azimuth) * flat,
-    );
-    camera.lookAt(0, view.centerY, 0);
+    eye.x = Math.sin(azimuth) * flat;
+    eye.y = view.centerY + Math.sin(view.elevation) * distance;
+    eye.z = Math.cos(azimuth) * flat;
+    eye.targetY = view.centerY;
   }
 
   function draw(ease: number) {
     updateCubes();
     updateCamera(ease);
-    renderer.render(scene, camera);
+    painter.draw(current, eye);
   }
 
   let frame = 0;
@@ -150,12 +79,15 @@ export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine 
     previous = now;
     const delta = Math.min(elapsed, 0.1);
 
-    // Drop resolution once on GPUs that cannot hold about 40 fps.
-    if (pixelRatio > 1) {
-      slowFrames = elapsed > 0.025 ? slowFrames + 1 : Math.max(0, slowFrames - 1);
-      if (slowFrames > 60) {
+    // Below about 40 fps drop the resolution. If it still crawls, tell the caller.
+    slowFrames = elapsed > (pixelRatio > 1 ? 0.025 : 0.045) ? slowFrames + 1 : Math.max(0, slowFrames - 1);
+    if (slowFrames > 30) {
+      slowFrames = 0;
+      if (pixelRatio > 1) {
         pixelRatio = 1;
         resize();
+      } else {
+        onSlow?.();
       }
     }
 
@@ -168,12 +100,9 @@ export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine 
   function resize() {
     const { clientWidth, clientHeight } = canvas;
     if (!clientWidth || !clientHeight) return;
-    renderer.setPixelRatio(pixelRatio);
-    renderer.setSize(clientWidth, clientHeight, false);
     const usable = clientHeight - (clientHeight < 500 ? CAPTION_SPACE : 0);
-    camera.aspect = clientWidth / usable;
-    camera.setViewOffset(clientWidth, usable, 0, 0, clientWidth, clientHeight);
-    camera.updateProjectionMatrix();
+    aspect = clientWidth / usable;
+    painter.resize(clientWidth, clientHeight, usable, pixelRatio);
     draw(still ? 1 : 0);
   }
 
@@ -235,12 +164,7 @@ export function createEngine(canvas: HTMLCanvasElement, still: boolean): Engine 
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerEnd);
       canvas.removeEventListener("pointercancel", onPointerEnd);
-      cubes.dispose();
-      geometry.dispose();
-      material.dispose();
-      floorGeometry.dispose();
-      floorMaterial.dispose();
-      renderer.dispose();
+      painter.dispose();
     },
   };
 }

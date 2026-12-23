@@ -29,7 +29,8 @@ export const viewport: Viewport = { themeColor: "#090b0f", colorScheme: "dark" }
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${archivo.variable} ${jetbrains.variable} antialiased`}>
+    // Browser extensions such as LanguageTool add attributes to <html> before React loads.
+    <html lang="en" className={`${archivo.variable} ${jetbrains.variable} antialiased`} suppressHydrationWarning>
       <body className="font-sans">{children}</body>
     </html>
   );

@@ -10,7 +10,8 @@ export function Stage() {
   const engineRef = useRef<Engine | null>(null);
   const activeRef = useRef(0);
   const [active, setActive] = useState(0);
-  const [failed, setFailed] = useState(false);
+  // Browsers can refuse WebGL, or lose it mid-visit after a graphics driver reset.
+  const [webgl, setWebgl] = useState(true);
 
   useEffect(() => {
     const sections = chapters.flatMap(({ id }) => document.getElementById(id) ?? []);
@@ -45,23 +46,37 @@ export function Stage() {
   }, []);
 
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     let cancelled = false;
     const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    // three.js loads after the text is already readable.
-    import("@/scene/engine")
-      .then(({ createEngine }) => {
-        if (cancelled || !canvasRef.current) return;
-        const engine = createEngine(canvasRef.current, still);
-        engine.setChapter(activeRef.current);
-        engineRef.current = engine;
-      })
-      .catch(() => setFailed(true));
+    const fallBack = () => setWebgl(false);
+
+    // The scene loads after the text is already readable.
+    async function load(target: HTMLCanvasElement) {
+      const [{ createEngine }, createPainter] = await Promise.all([
+        import("@/scene/engine"),
+        webgl
+          ? import("@/scene/webgl").then((module) => module.createWebglPainter)
+          : import("@/scene/canvas2d").then((module) => module.createCanvasPainter),
+      ]);
+      if (cancelled) return;
+      const engine = createEngine(target, createPainter(target), still, webgl ? fallBack : undefined);
+      engine.setChapter(activeRef.current);
+      engineRef.current = engine;
+    }
+
+    if (webgl) canvas.addEventListener("webglcontextlost", fallBack);
+    load(canvas).catch(() => {
+      if (!cancelled && webgl) fallBack();
+    });
     return () => {
       cancelled = true;
+      canvas.removeEventListener("webglcontextlost", fallBack);
       engineRef.current?.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [webgl]);
 
   return (
     <aside
@@ -69,15 +84,15 @@ export function Stage() {
       className="sticky top-0 z-10 h-[38svh] overflow-hidden transition-colors duration-1000 lg:fixed lg:inset-y-0 lg:right-0 lg:h-auto lg:w-1/2"
       style={{ backgroundColor: chapters[active].color }}
     >
+      {/* A canvas keeps its first context type for life, so the fallback needs a fresh one. */}
       <canvas
+        key={webgl ? "webgl" : "2d"}
         ref={canvasRef}
         className="block size-full cursor-grab touch-pan-y active:cursor-grabbing"
       />
-      {!failed && (
         <p className="pointer-events-none absolute inset-x-5 bottom-4 text-sm font-medium leading-snug text-bg lg:inset-x-8 lg:bottom-7 lg:max-w-sm lg:text-base">
           {chapters[active].caption}
         </p>
-      )}
     </aside>
   );
 }
